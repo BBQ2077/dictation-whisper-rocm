@@ -36,6 +36,7 @@ SENT_END = "。！？…"
 
 # 第一段沒有前文時用的提示：讓輸出維持繁體並帶標點
 DEFAULT_PROMPT = "以下是一段繁體中文的口語內容，有適當的標點符號。"
+FLUSH_S = 12.0                    # B：緩衝區超過這個秒數又找不到段落邊界，就在停頓處切開
 
 Segments = list[tuple[float, float, str]]          # (start 秒, end 秒, 文字)
 Transcribe = Callable[[np.ndarray, str], Segments]
@@ -153,6 +154,14 @@ def _align(done: str, hyp: str) -> int:
     return min(len(hyp), last.b + last.size + (len(done) - (last.a + last.size)))
 
 
+def _overlap(carry: str, hyp: str) -> int:
+    """carry 的結尾和 hyp 的開頭重疊幾個字（至少 2 個字才算）。"""
+    for k in range(min(len(carry), len(hyp)), 1, -1):
+        if hyp.startswith(carry[-k:]):
+            return k
+    return 0
+
+
 def _common(a: str, b: str) -> str:
     n = 0
     for x, y in zip(a, b):
@@ -206,6 +215,7 @@ class LiveSession:
         self.done_n = ""
         self.done_raw = ""
         self.prev_tail = ""
+        self.carry = ""                   # 切開後：切點前打出的最後幾個字，用來跳過重疊
         self.last_run_len = 0
         self.calls = 0
         self.busy_s = 0.0
@@ -373,7 +383,7 @@ class LiveSession:
         if DEBUG:
             self.log(f"[{len(self.buf) / SR:4.1f}s] {hyp}")
         nh, pos = _norm(hyp)
-        off = _align(self.done_n, nh)
+        off = self._offset(nh)
         tail = nh[off:]
         agree = _common(tail, self.prev_tail)
         if agree:
@@ -385,7 +395,15 @@ class LiveSession:
             off = b
         self.done_n = nh[:off]
         self.prev_tail = nh[off:]
+        if self.done_n:
+            self.carry = ""
         self._trim(marks, nh, pos, off)
+
+    def _offset(self, nh: str) -> int:
+        """新結果 nh 中已打出部分的長度。剛切開時（done_n 空）用 carry 跳過和切點前重疊的字。"""
+        if not self.done_n and self.carry:
+            return _overlap(self.carry, nh)
+        return _align(self.done_n, nh)
 
     def _trim(self, marks, nh: str, pos: list[int], off: int) -> None:
         """緩衝區超過 8 秒：把已完全打出的整段從緩衝區移除。"""
@@ -397,19 +415,41 @@ class LiveSession:
             if raw_end <= done_raw_end + 1:
                 cut = (raw_end, end_s)
         if cut is None:
-            if len(self.buf) > 20 * SR:              # 一直沒有段落邊界：保留最後 4 秒
-                self.log("live: 緩衝過長，強制截斷")
-                self._drop(len(self.buf) - 4 * SR)
-                self.done_n = self.prev_tail = self.done_raw = ""
-                self.last_run_len = len(self.buf)
+            if len(self.buf) > FLUSH_S * SR:         # 一直沒有段落邊界（或引擎沒有時間軸）
+                self._agree_flush()
             return
         raw_end, end_s = cut
         n_cut = sum(1 for p in pos if p < raw_end)   # 被移除的正規化字數
         self._drop(int(end_s * SR))
+        self.carry = ""
         self.done_n = self.done_n[n_cut:]
         # done_raw：已打出、仍留在緩衝區的原文（用來算前文提示）
         keep = len(self.done_n)
         self.done_raw = self._raw_tail_of(keep)
+        self.last_run_len = len(self.buf)
+
+    def _agree_flush(self) -> None:
+        """在 6 秒之後最安靜的地方切開：切點前的音訊整段辨識，打出其中還沒打的部分，
+        緩衝區從切點重新開始。已打出的字不會再打一次。"""
+        lo, hi = int(6 * SR) // FRAME, len(self.rms) - 10
+        cut_f = lo + int(np.argmin(self.rms[lo:hi])) if hi > lo else len(self.rms)
+        n = cut_f * FRAME
+        segs = self._asr(self.buf[:n], self._agree_prompt())
+        hyp, _ = _hyp(segs, final=False)
+        rest = self.done_n                    # 已打出、但位在切點之後的字（切點前沒辨識出字＝全部）
+        if hyp and not _hallucination(hyp):
+            nh, pos = _norm(hyp)
+            off = self._offset(nh)
+            if off < len(nh):                 # 切點前還有沒打的：補打，已打的全在切點前
+                self._emit(hyp[pos[off - 1] + 1 if off > 0 else 0:])
+                rest = ""
+            elif self.done_n:                 # 已打的比切點還後面：留下切點後那段繼續比對
+                rest = self.done_n[_align(nh, self.done_n):]
+        self.log(f"live: 緩衝 {len(self.buf) / SR:.1f}s 沒有段落邊界，在 {n / SR:.1f}s 停頓處切開")
+        self._drop(n)
+        self.done_n, self.prev_tail = rest, ""
+        self.done_raw = self._raw_tail_of(len(rest))
+        self.carry = "" if rest else _norm(self.text)[0][-12:]
         self.last_run_len = len(self.buf)
 
     def _raw_tail_of(self, n_norm: int) -> str:
@@ -432,7 +472,7 @@ class LiveSession:
         if not hyp or _hallucination(hyp):
             return
         nh, pos = _norm(hyp)
-        off = _align(self.done_n, nh)
+        off = self._offset(nh)
         start = pos[off - 1] + 1 if off > 0 else 0
         self._emit(hyp[start:])
 

@@ -30,6 +30,16 @@ TAIL_SECONDS = 0.8  # 放開後再補錄一點，避免尾音被切掉
 # 預設錄音裝置（None = 用系統預設）。UI 啟動後會依裝置清單自動選；CLI 可用 --device 指定。
 DEFAULT_DEVICE: int | None = None
 
+# 掉音判定：實際收到的音訊比錄音時間少超過「0.5 秒＋10%」就算掉資料。
+# 正常時 5 秒只差 0.2～0.3 秒（串流啟動延遲）；USB 掉資料時 5 秒常只剩 0.3～2 秒。
+DROP_BASE_S = 0.5
+DROP_RATIO = 0.10
+
+
+def is_dropout(wall: float, got: float) -> bool:
+    """wall＝錄音經過秒數，got＝實際收到的音訊秒數。"""
+    return wall - got > DROP_BASE_S + DROP_RATIO * wall
+
 
 class Recorder:
     """錄音器。start() 非阻塞，stop() 回傳 WAV 路徑。"""
@@ -42,6 +52,9 @@ class Recorder:
         self._lock = threading.Lock()
         self.device = device
         self.tap = None              # live.Tap；None＝只錄成 WAV
+        self._t_start = 0.0
+        self._got = 0                # callback 收到的取樣數
+        self.last_stats: tuple[float, float] = (0.0, 0.0)   # 上一次 (錄音秒數, 收到秒數)
 
     # ---------- 裝置 ----------
     @staticmethod
@@ -64,6 +77,7 @@ class Recorder:
                 return
             self._frames = []
             self._q = queue.Queue()
+            self._got = 0
             self._stream = sd.RawInputStream(
                 samplerate=DEVICE_SAMPLE_RATE,
                 channels=CHANNELS,
@@ -72,11 +86,19 @@ class Recorder:
                 device=self.device,
                 callback=self._on_audio,
             )
+            self._t_start = time.monotonic()
             self._stream.start()
+
+    def stats(self) -> tuple[float, float]:
+        """錄音中：(已錄秒數, 實際收到的音訊秒數)。"""
+        if self._stream is None:
+            return self.last_stats
+        return time.monotonic() - self._t_start, self._got / DEVICE_SAMPLE_RATE
 
     def _on_audio(self, indata, frames, time_info, status) -> None:  # noqa: ANN001
         if status:
             print(f"[audio] {status}", file=sys.stderr)
+        self._got += frames
         b = bytes(indata)
         self._q.put(b)
         tap = self.tap
@@ -102,12 +124,14 @@ class Recorder:
         if stream is None:
             return None
 
+        wall = time.monotonic() - self._t_start
         stream.stop()
         stream.close()
         self._drain(TAIL_SECONDS)  # 先吸乾 queue 裡已錄到的尾巴
 
         data = b"".join(self._frames)
         self._frames = []
+        self.last_stats = (wall, len(data) / 2 / CHANNELS / DEVICE_SAMPLE_RATE)
         if not data:
             return None
 

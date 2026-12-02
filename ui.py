@@ -25,6 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import json
 
+import engines
 import live
 import record as rec_mod
 import textout
@@ -68,7 +69,7 @@ def _ensure_runtime() -> None:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT)
     subprocess.Popen(
-        [str(VENV_PY), str(Path(__file__).resolve()), "--relayed"],
+        [str(py), str(Path(__file__).resolve()), "--relayed"],
         cwd=str(ROOT), env=env,
         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
     sys.exit(0)
@@ -123,7 +124,14 @@ TIMING_RELEASE = "放開後一次出"
 TIMING_SEGMENT = "邊說邊出：A 分段"
 TIMING_AGREE = "邊說邊出：B 即時"
 SETTINGS_FILE = ROOT / "config" / "ui.json"
-SETTINGS_KEYS = ("out_timing", "live_pause", "live_max", "inject_method", "hotkey_name")
+SETTINGS_KEYS = ("out_timing", "live_pause", "live_max", "inject_method", "hotkey_name",
+                 "lang", "use_gpu", "do_txt", "do_inject", "txt_mode", "txt_path")
+SETTINGS_CHOICES = {
+    "out_timing": (TIMING_RELEASE, TIMING_SEGMENT, TIMING_AGREE),
+    "inject_method": ("貼上", "模擬按鍵"),
+    "lang": ("zh", "en", "ja", "ko", "auto"),
+    "txt_mode": (TXT_APPEND, TXT_NEW, TXT_OFF),
+}
 
 HOTKEY_KEYS = ["ScrollLock", "Pause", "F4", "F5", "F6", "F7", "F8", "F9",
                "Insert", "Home", "End", "PageUp", "PageDown", "RAlt", "RCtrl"]
@@ -139,7 +147,7 @@ STATES = {
 class DictationApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        root.title("Dictation · Whisper (ROCm)")
+        root.title("Dictation (ROCm)")
         root.geometry("880x680")
         root.minsize(720, 540)
 
@@ -152,6 +160,8 @@ class DictationApp:
         # 設定
         self.mic = tk.StringVar(value="")
         self.mic_map: dict[str, int] = {}
+        self._mic_pref = ""                # 手動選過的麥克風名稱（不含索引），存在設定檔
+        self.model = tk.StringVar(value=engines.LABELS[engines.DEFAULT])
         self.lang = tk.StringVar(value="zh")
         self.use_gpu = tk.BooleanVar(value=True)
 
@@ -167,53 +177,121 @@ class DictationApp:
         self._live_t0 = 0.0
         self._live_first = True
         self._clip_saved: str | None = None
-        self._load_settings()
         self._mic_manual = False           # 使用者手動選過麥克風就不自動換
         self._mic_retry_at = 0.0
         self._atr_seen: bool | None = None
         self.txt_mode = tk.StringVar(value=TXT_APPEND)
         self.txt_path = tk.StringVar(value=str(DEFAULT_TXT))
+        self._load_settings()
 
         self.status = tk.StringVar(value="")
 
-        # 模型常駐：UI 開 → 起 server（背景）；UI 關 → 一起關
-        self.srv = whisper_srv.WhisperServer(language="zh")
+        # 模型常駐：UI 開 → 背景載入；換模型／語言／GPU → 舊的完全結束後才載入新的；UI 關 → 一起關
+        self.srv: whisper_srv.ManagedServer | None = None
         self.srv_ok = False
+        self.srv_state = "loading"         # loading／ok／error
         self._srv_lock = threading.Lock()
+        self._srv_want: tuple | None = None
+        self._srv_have: tuple | None = None
+        self._srv_worker = False
 
         self._build()
         self.refresh_mics()
         self.start_hotkey()
         self._tick()
-        threading.Thread(target=self._boot_server, daemon=True).start()
+        self._reconfigure()
         log("UI 啟動完成")
 
     # ============================================================ 模型常駐
-    def _boot_server(self) -> None:
-        """背景把模型載進記憶體。之後每次轉文字只花 0.2～0.9 秒。"""
-        try:
-            ok = self.srv.start(timeout=180)
-        except Exception as exc:
-            log(f"server 啟動失敗: {exc}")
-            self._uiq.put(("srv", ("error", str(exc))))
-            return
-        self.srv_ok = ok
-        self._uiq.put(("srv", ("ok" if ok else "timeout", "")))
+    def _want(self) -> tuple[str, str, bool]:
+        return engines.key_of(self.model.get()), self.lang.get(), bool(self.use_gpu.get())
+
+    def _reconfigure(self, _e=None) -> None:
+        """模型、語言或 GPU 改了：背景換伺服器。連續改好幾次只會載入最後一個。"""
+        want = self._want()
+        self._save_settings()
+        self.root.title(f"Dictation · {engines.SHORT[want[0]]} (ROCm)")
+        with self._srv_lock:
+            self._srv_want = want
+            if want == self._srv_have and not self._srv_worker and self.srv_state == "ok":
+                return
+            if want == self._srv_have and self.srv_state == "error":
+                self._srv_have = None        # 上次載入失敗：同一組設定再試一次
+            self.srv_ok = False
+            self.srv_state = "loading"
+            self._set_model_label("loading", "等待目前的錄音／辨識結束…" if self.busy or self.rec.recording else "")
+            if self._srv_worker:
+                return
+            self._srv_worker = True
+        threading.Thread(target=self._srv_loop, daemon=True).start()
+
+    def _srv_loop(self) -> None:
+        while True:
+            with self._srv_lock:
+                want = self._srv_want
+                if want == self._srv_have:
+                    self._srv_worker = False
+                    return
+            while want is not None and (self.busy or self.rec.recording):
+                time.sleep(0.1)          # 錄音或辨識中不換，等它做完
+            old, self.srv = self.srv, None
+            if old is not None:
+                self._uiq.put(("srv", (want, "unloading", "")))
+                t0 = time.time()
+                old.close()
+                log(f"卸載 {type(old).__name__}：{time.time() - t0:.1f}s")
+            if want is None:             # UI 結束
+                with self._srv_lock:
+                    self._srv_have = None
+                    self._srv_worker = False
+                return
+            key, lang, gpu = want
+            self._uiq.put(("srv", (want, "loading", "")))
+            srv = engines.make(key, language=lang, gpu=gpu)
+            try:
+                ok = srv.start(timeout=180)
+                detail = f"{getattr(srv, 'load_s', 0.0):.1f}" if ok else \
+                    "逾時或啟動失敗，詳見 logs\\" + getattr(srv, "log_name", "server.log")
+            except Exception as exc:
+                ok, detail = False, str(exc)
+            log(f"載入 {key} lang={lang} gpu={gpu}：{'成功 ' + detail + 's' if ok else detail}")
+            with self._srv_lock:
+                self.srv, self._srv_have = srv, want
+                stale = self._srv_want != want
+            if not stale:
+                self._uiq.put(("srv", (want, "ok" if ok else "error", detail)))
 
     def _shutdown_server(self) -> None:
-        """UI 關閉時把 server 一起帶走，不留孤兒。"""
-        try:
-            self.srv.close()
-            log("server 已關閉")
-        except Exception as exc:
-            log(f"server 關閉失敗: {exc}")
+        """UI 關閉時把伺服器一起關掉（UI 當掉時由 Job Object 代勞）。"""
+        with self._srv_lock:
+            self._srv_want = None
+            srv, self.srv = self.srv, None
+        if srv is not None:
+            try:
+                srv.close()
+                log("server 已關閉")
+            except Exception as exc:
+                log(f"server 關閉失敗: {exc}")
 
     def _ensure_server(self) -> str | None:
-        """回傳 None 表示可用；否則回傳錯誤描述。"""
-        with self._srv_lock:
-            if self.srv_ok and self.srv.alive:
-                return None
-        return "模型還在載入，請再等一下"
+        """回傳 None 表示可用；否則回傳原因。"""
+        srv = self.srv
+        if self.srv_ok and srv is not None and srv.alive:
+            return None
+        return "模型載入中，請再等一下" if self.srv_state == "loading" else "模型沒有載入"
+
+    def _set_model_label(self, state: str, detail: str = "") -> None:
+        lbl = getattr(self, "lbl_model", None)
+        if lbl is None:
+            return
+        if state == "ok":
+            lbl.config(text=f"✓ 已載入（{detail} 秒）", foreground="#070")
+        elif state == "error":
+            lbl.config(text=f"✗ {detail}"[:90], foreground="#c00")
+        elif state == "unloading":
+            lbl.config(text="卸載中…", foreground="#c60")
+        else:
+            lbl.config(text=detail or "載入中…", foreground="#c60")
 
     # ============================================================ UI
     def _build(self) -> None:
@@ -252,7 +330,25 @@ class DictationApp:
         cfg = ttk.LabelFrame(self.root, text="設定", padding=10)
         cfg.pack(fill="x", padx=14)
 
-        # 列 1：麥克風 + 語言 + GPU
+        # 列 0：模型 + 語言 + GPU（改了就換伺服器：舊的完全結束後才載入新的）
+        r0 = ttk.Frame(cfg)
+        r0.pack(fill="x", pady=(0, 8))
+        ttk.Label(r0, text="模型", width=6).pack(side="left")
+        cbo_model = ttk.Combobox(r0, textvariable=self.model, width=24, state="readonly",
+                                 values=list(engines.LABELS.values()))
+        cbo_model.pack(side="left")
+        cbo_model.bind("<<ComboboxSelected>>", self._reconfigure)
+        ttk.Label(r0, text="語言", width=5).pack(side="left", padx=(16, 0))
+        cbo_lang = ttk.Combobox(r0, textvariable=self.lang, width=6, state="readonly",
+                                values=list(SETTINGS_CHOICES["lang"]))
+        cbo_lang.pack(side="left")
+        cbo_lang.bind("<<ComboboxSelected>>", self._reconfigure)
+        ttk.Checkbutton(r0, text="GPU", variable=self.use_gpu,
+                        command=self._reconfigure).pack(side="left", padx=(10, 0))
+        self.lbl_model = ttk.Label(r0, text="載入中…", foreground="#c60")
+        self.lbl_model.pack(side="left", padx=(12, 0))
+
+        # 列 1：麥克風
         r1 = ttk.Frame(cfg)
         r1.pack(fill="x", pady=(0, 8))
         ttk.Label(r1, text="麥克風", width=6).pack(side="left")
@@ -261,10 +357,6 @@ class DictationApp:
         self.cbo_mic.bind("<<ComboboxSelected>>", self._on_mic)
         ttk.Button(r1, text="重新掃描", width=10,
                    command=self.refresh_mics).pack(side="left")
-        ttk.Label(r1, text="語言", width=5).pack(side="left", padx=(16, 0))
-        ttk.Combobox(r1, textvariable=self.lang, width=6, state="readonly",
-                     values=["zh", "en", "ja", "ko", "auto"]).pack(side="left")
-        ttk.Checkbutton(r1, text="GPU", variable=self.use_gpu).pack(side="left", padx=(10, 0))
 
         # 列 2：熱鍵
         r2 = ttk.Frame(cfg)
@@ -361,20 +453,31 @@ class DictationApp:
             data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         except Exception:
             data = {}
+        if not isinstance(data, dict):
+            data = {}
         if data.get("inject_method") == "逐字":
             data["inject_method"] = "模擬按鍵"
         for k in SETTINGS_KEYS:
-            if isinstance(data.get(k), str) and data[k]:
-                getattr(self, k).set(data[k])
+            var, v = getattr(self, k), data.get(k)
+            if isinstance(var, tk.BooleanVar):
+                if isinstance(v, bool):
+                    var.set(v)
+            elif isinstance(v, str) and v and v in SETTINGS_CHOICES.get(k, (v,)):
+                var.set(v)
+        self.model.set(engines.LABELS.get(data.get("model"), engines.LABELS[engines.DEFAULT]))
+        mic = data.get("mic")
+        self._mic_pref = mic if isinstance(mic, str) else ""
+        self._mic_manual = bool(self._mic_pref)
         for k in SETTINGS_KEYS:
             getattr(self, k).trace_add("write", lambda *_: self._save_settings())
 
     def _save_settings(self) -> None:
+        data = {k: getattr(self, k).get() for k in SETTINGS_KEYS}
+        data["model"] = engines.key_of(self.model.get())
+        data["mic"] = self._mic_pref
         try:
             SETTINGS_FILE.parent.mkdir(exist_ok=True)
-            SETTINGS_FILE.write_text(
-                json.dumps({k: getattr(self, k).get() for k in SETTINGS_KEYS},
-                           ensure_ascii=False, indent=1), encoding="utf-8")
+            SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         except Exception as exc:
             log(f"設定存檔失敗: {exc}")
 
@@ -440,7 +543,7 @@ class DictationApp:
             self.set_status("沒有錄音裝置")
             return False
 
-        prev = self.mic.get().split("] ", 1)[-1]     # 之前選的（不含索引，插拔後索引會變）
+        prev = self.mic.get().split("] ", 1)[-1] or self._mic_pref   # 不含索引，插拔後索引會變
         self.mic_map = {}
         labels = []
         for idx, name in devs:
@@ -478,6 +581,8 @@ class DictationApp:
 
     def _on_mic(self, _e=None) -> None:
         self._mic_manual = True
+        self._mic_pref = self.mic.get().split("] ", 1)[-1]
+        self._save_settings()
         self._apply_mic()
         self.set_status(f"麥克風切換為：{self.mic.get()}")
 
@@ -518,6 +623,9 @@ class DictationApp:
     def start(self) -> None:
         if self.busy or self.rec.recording:
             return
+        if self.srv_state == "loading":
+            self.set_status("模型切換／載入中，載好再說話")
+            return
         winfocus.track()
         log("start: 錄音開始")
         tap = self._live_begin()
@@ -544,10 +652,12 @@ class DictationApp:
         t = self.out_timing.get()
         if t == TIMING_RELEASE:
             return None
-        if self._ensure_server() is not None:
-            self.set_status("模型還在載入，這次改用放開後一次出")
+        why = self._ensure_server()
+        if why is not None:
+            self.set_status(f"{why}，這次改用放開後一次出")
             return None
         lang = self.lang.get()
+        self._live_srv = self.srv          # 這一句固定用同一個伺服器（換模型會等這句結束）
         tap = live.Tap()
         try:
             pause, max_seg = float(self.live_pause.get()), float(self.live_max.get())
@@ -560,7 +670,8 @@ class DictationApp:
             emit=lambda p: self._uiq.put(("piece", p)),
             done=lambda full: self._uiq.put(("live_done", full)),
             pause=pause, max_seg=max_seg,
-            default_prompt=live.DEFAULT_PROMPT if lang == "zh" else "",
+            default_prompt=live.DEFAULT_PROMPT
+            if lang == "zh" and getattr(self.srv, "wants_hint", True) else "",
             log=log)
         self._live_t0 = time.time()
         self._live_first = True
@@ -578,7 +689,7 @@ class DictationApp:
         self._live = None
 
     def _live_asr(self, pcm, prompt: str):
-        data = self.srv.transcribe_bytes(live.to_wav(pcm), prompt=prompt)
+        data = self._live_srv.transcribe_bytes(live.to_wav(pcm), prompt=prompt)
         return whisper_srv.segments_of(data)
 
     def _live_piece(self, piece: str) -> None:
@@ -601,6 +712,10 @@ class DictationApp:
         if sess:
             log(f"live[{sess.mode}] {len(full)} 字，辨識 {sess.calls} 次 {sess.busy_s:.1f}s")
         self._finish(full, took, inject=False, show=False)
+        drop, self._drop_msg = getattr(self, "_drop_msg", ""), ""
+        if drop:
+            self.root.bell()
+            self.set_state("idle", f"{drop}，這段可能有錯字")
 
     def stop(self) -> None:
         if not self.rec.recording:
@@ -608,11 +723,17 @@ class DictationApp:
         if self._live:
             self.rec.stop()             # 音訊已同步複製到 tap
             self.rec.tap = None
+            self._drop_msg = self._check_dropout()
             self.busy = True
             self._live.finish()
             self.set_state("working", "收尾中…")
             return
         wav = self.rec.stop()
+        drop = self._check_dropout()
+        if drop:
+            self.root.bell()
+            self.set_state("idle", f"{drop}，這段沒送辨識，請重講")
+            return
         if wav is None:
             self.set_state("idle", "沒有錄到聲音")
             return
@@ -620,38 +741,42 @@ class DictationApp:
         self.set_state("working", f"錄音結束，排隊轉文字（{len(self._pending)}）…")
         self._pump()
 
+    def _check_dropout(self) -> str:
+        """比對錄音時間與實際收到的音訊；掉資料回傳提示字串，正常回傳空字串。"""
+        wall, got = self.rec.last_stats
+        drop = rec_mod.is_dropout(wall, got)
+        log(f"錄音：{wall:.1f}s，收到 {got:.1f}s" + ("，麥克風掉資料" if drop else ""))
+        return f"麥克風掉資料（錄 {wall:.1f} 秒只收到 {got:.1f} 秒）" if drop else ""
+
     def _pump(self) -> None:
         if self.busy or not self._pending:
             return
+        if self.srv_state == "loading":
+            self.set_status(f"模型載入中，載好後自動轉文字（排隊 {len(self._pending)} 段）")
+            return
+        # 主執行緒先把 Tk 變數讀出來，子執行緒才不會炸
+        key, lang, use_gpu = self._want()
+        srv = self.srv if self._ensure_server() is None else None
+        if srv is None and key != "whisper":
+            n, self._pending = len(self._pending), []
+            self.set_state("idle", f"{engines.SHORT[key]} 沒有載入，{n} 段沒轉（原因見模型那一列）")
+            return
         wav = Path(self._pending.pop(0))
         self.busy = True
-        # 主執行緒先把 Tk 變數讀出來，子執行緒才不會炸
-        lang = self.lang.get()
-        use_gpu = self.use_gpu.get()
         self.set_state("working", f"轉文字中… {wav.name}")
-        threading.Thread(target=self._worker, args=(wav, lang, use_gpu),
+        threading.Thread(target=self._worker, args=(wav, srv, lang, use_gpu),
                          daemon=True).start()
 
-    def _worker(self, wav: Path, lang: str, use_gpu: bool) -> None:
+    def _worker(self, wav: Path, srv, lang: str, use_gpu: bool) -> None:
         t0 = time.time()
         try:
-            # 語言或 GPU 設定跟 server 當時不一樣 → 重啟 server（只比較需要時）
-            with self._srv_lock:
-                need_restart = (self.srv_ok
-                                and (self.srv.language != lang
-                                     or self.srv.gpu != use_gpu))
-            if need_restart:
-                log(f"重啟 server：lang {self.srv.language}→{lang}, gpu {self.srv.gpu}→{use_gpu}")
-                self.srv.language, self.srv.gpu = lang, use_gpu
-                self.srv_ok = self.srv.restart(timeout=180)
-
-            if self.srv_ok and self.srv.alive:
-                text = self.srv.transcribe_text(wav)
-                if text.strip():
+            if srv is not None:
+                text = srv.transcribe_text(wav)
+                if text.strip() or not isinstance(srv, whisper_srv.WhisperServer):
                     self._uiq.put(("done", (text, time.time() - t0)))
                     return
                 log("server 回傳空白，改用 whisper-cli")
-
+            # Whisper 伺服器沒起來：改用 whisper-cli 單次辨識
             text = rec_mod.transcribe(wav, language=lang, gpu=use_gpu)
             import punct
             self._uiq.put(("done", (punct.polish(text), time.time() - t0)))
@@ -684,15 +809,21 @@ class DictationApp:
                 self.busy = False
                 self._failed(payload)
             elif kind == "srv":
-                state, detail = payload
+                want, state, detail = payload
+                if want != self._srv_want:
+                    continue                 # 已經又換了設定，這則過時
+                name = engines.SHORT[want[0]]
                 if state == "ok":
-                    self.srv_ok = True
-                    self.set_status("模型已載入，可以開始說話")
-                    log("server 就緒")
+                    self.srv_ok, self.srv_state = True, "ok"
+                    self.set_status(f"{name} 已載入，可以開始說話")
+                elif state == "error":
+                    self.srv_ok, self.srv_state = False, "error"
+                    if want[0] == "r2t2" and "找不到" in detail:
+                        detail += "（執行 setup.bat -R2T2 安裝）"
+                    self.set_status(f"{name} 載入失敗：{detail}")
                 else:
-                    self.srv_ok = False
-                    self.set_status(f"模型載入失敗：{detail}")
-                    log(f"server 未就緒: {state} {detail}")
+                    self.set_status(f"{'卸載舊模型' if state == 'unloading' else '載入 ' + name}…")
+                self._set_model_label(state, detail)
 
         # 2. 追蹤使用者正在用的視窗（輸入框所在處）
         try:
@@ -723,7 +854,11 @@ class DictationApp:
 
         # 錄音計時
         if self.rec.recording:
-            self.lbl_timer.config(text=f"{time.time() - self._t0:5.1f}s")
+            wall, got = self.rec.stats()
+            if rec_mod.is_dropout(wall, got):
+                self.lbl_timer.config(text=f"{wall:5.1f}s ⚠ 掉音", fg="#c00")
+            else:
+                self.lbl_timer.config(text=f"{wall:5.1f}s", fg="#c60")
         else:
             self.lbl_timer.config(text="")
 
@@ -824,13 +959,17 @@ class DictationApp:
         self.status.set(msg)
 
     # ============================================================ 輸出
-    def _write(self, text: str) -> Path:
-        OUT_DIR.mkdir(exist_ok=True)
+    def _txt_target(self) -> Path:
+        """TXT 路徑；「新檔」模式在檔名後加時間。路徑欄本身不改，下次仍以它為準。"""
         raw = self.txt_path.get().strip()
         path = Path(raw).expanduser() if raw else DEFAULT_TXT
         if self.txt_mode.get() == TXT_NEW:
             stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
             path = path.with_name(f"{path.stem}-{stamp}{path.suffix or '.txt'}")
+        return path
+
+    def _write(self, text: str) -> Path:
+        path = self._txt_target()
         path.parent.mkdir(parents=True, exist_ok=True)
 
         stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -841,7 +980,6 @@ class DictationApp:
                 block = "\n" + block
         with path.open("a", encoding="utf-8") as f:
             f.write(block)
-        self.txt_path.set(str(path))
         return path
 
     def pick_txt(self) -> None:
@@ -856,17 +994,13 @@ class DictationApp:
         if not text:
             messagebox.showinfo("沒有內容", "文字區是空的。")
             return
-        path = Path(self.txt_path.get().strip()).expanduser() or DEFAULT_TXT
+        path = self._txt_target()
         try:
-            if self.txt_mode.get() == TXT_NEW:
-                stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-                path = path.with_name(f"{path.stem}-{stamp}{path.suffix or '.txt'}")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text + "\n", encoding="utf-8")
         except Exception as exc:
             messagebox.showerror("寫入失敗", str(exc))
             return
-        self.txt_path.set(str(path))
         self.set_status(f"已寫入 {path}")
 
     def copy_all(self) -> None:
@@ -879,10 +1013,14 @@ class DictationApp:
         self.text.delete("1.0", "end")
 
     def open_folder(self) -> None:
-        import subprocess
-        p = Path(self.txt_path.get().strip()).expanduser() or DEFAULT_TXT
-        p = p if p.parent.exists() else OUT_DIR
-        subprocess.Popen(["explorer", str(p)])
+        raw = self.txt_path.get().strip()
+        p = Path(raw).expanduser() if raw else DEFAULT_TXT
+        if p.is_file():
+            subprocess.Popen(["explorer", f"/select,{p}"])
+            return
+        folder = p.parent if p.parent.is_dir() else OUT_DIR
+        folder.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["explorer", str(folder)])
 
     def pick_media(self) -> None:
         p = filedialog.askopenfilename(
@@ -896,7 +1034,6 @@ class DictationApp:
         if src.suffix.lower() != ".wav":
             wav = OUT_DIR / "from_media.wav"
             OUT_DIR.mkdir(exist_ok=True)
-            import subprocess
             try:
                 subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                                 "-i", str(src), "-ar", str(rec_mod.SAMPLE_RATE),
