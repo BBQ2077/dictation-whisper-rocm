@@ -119,12 +119,6 @@ class ManagedServer:
             time.sleep(0.25)
         return False
 
-    def log_tail(self, n: int = 600) -> str:
-        try:
-            return (LOG_DIR / self.log_name).read_text(encoding="utf-8", errors="replace")[-n:]
-        except Exception:
-            return ""
-
     # ---------- 啟動 / 關閉 ----------
     def start(self, *, timeout: float = 180.0) -> bool:
         """啟動並等到可以辨識。失敗回 False（原因見 logs\\<log_name>）。"""
@@ -178,10 +172,6 @@ class ManagedServer:
                     log.close()
                 except Exception:
                     pass
-
-    def restart(self, *, timeout: float = 180.0) -> bool:
-        self.close()
-        return self.start(timeout=timeout)
 
     # ---------- 推理 ----------
     def transcribe_bytes(self, wav_bytes: bytes, *, prompt: str = "",

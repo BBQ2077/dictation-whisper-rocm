@@ -1,5 +1,9 @@
 """離線單元測試（不需要 GPU 或伺服器）：python -m unittest tests.unit_test"""
+import datetime as dt
+import os
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -9,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import live      # noqa: E402
 import r2t2_srv  # noqa: E402
+import record    # noqa: E402
+import ui        # noqa: E402
 
 
 class R2T2Format(unittest.TestCase):
@@ -100,6 +106,65 @@ class AgreeFlush(unittest.TestCase):
         self.assertEqual(live._overlap("然後就是有個", "就是有個設定"), 4)
         self.assertEqual(live._overlap("然後", "設定"), 0)
         self.assertEqual(live._overlap("個", "個設定"), 0)     # 1 個字不算
+
+
+
+class Files(unittest.TestCase):
+    """聽寫紀錄只留 N 天、錄音暫存會清、紀錄檔輪替。"""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
+
+    def test_prune_append_file(self):
+        p = self.d / "dictation.txt"
+        p.write_text("[2026-11-01 10:00:00] 舊的一筆\n第二行\n[2026-11-29 09:00:00] 新的\n", encoding="utf-8")
+        n = ui.prune_txt(p, 7, now=dt.datetime(2026, 12, 3))
+        self.assertEqual(n, 1)
+        self.assertEqual(p.read_text(encoding="utf-8"), "[2026-11-29 09:00:00] 新的\n")
+        self.assertEqual(ui.prune_txt(p, 1, now=dt.datetime(2026, 12, 3)), 1)
+        self.assertFalse(p.exists())                       # 全部過期：檔案刪掉
+
+    def test_prune_new_files_only_ours(self):
+        p = self.d / "dictation.txt"
+        old, new = self.d / "dictation-20261101-100000.txt", self.d / "dictation-20261202-100000.txt"
+        other = self.d / "dictation-notes.txt"
+        for f in (old, new, other):
+            f.write_text("x", encoding="utf-8")
+        self.assertEqual(ui.prune_txt(p, 7, now=dt.datetime(2026, 12, 3)), 1)
+        self.assertEqual(sorted(f.name for f in self.d.iterdir()), sorted([new.name, other.name]))
+
+    def test_rotate(self):
+        p = self.d / "ui.log"
+        p.write_bytes(b"x" * 20)
+        ui.rotate(p, limit=10)
+        self.assertFalse(p.exists())
+        self.assertEqual((self.d / "ui.log.1").read_bytes(), b"x" * 20)
+        p.write_bytes(b"y" * 5)
+        ui.rotate(p, limit=10)
+        self.assertTrue(p.exists())
+
+    def test_temp_wav_cleanup(self):
+        w = record.temp_wav()
+        self.assertTrue(w.name.startswith(record.TMP_PREFIX) and w.exists())
+        self.assertEqual(record.clean_stale(), 0)          # 剛建立的不刪（可能另一個視窗正在用）
+        os.utime(w, (time.time() - 7200, time.time() - 7200))
+        self.assertGreaterEqual(record.clean_stale(), 1)
+        self.assertFalse(w.exists())
+        record.remove(w)                                   # 不存在也不出錯
+
+    def test_incremental_rms(self):
+        rng = np.random.default_rng(1)
+        s = live.LiveSession(mode="agree", src_rate=48000, pull=lambda: b"", transcribe=lambda p, t: [],
+                             emit=lambda p: None, done=lambda t: None)
+        chunks = [rng.integers(-3000, 3000, n, dtype=np.int16).tobytes() for n in (1000, 3072, 777, 4800, 2048)]
+        for c in chunks:
+            s.pull = lambda c=c: c
+            s._take()
+        s._drop(5 * live.FRAME)
+        s.pull = lambda: rng.integers(-3000, 3000, 3000, dtype=np.int16).tobytes()
+        s._take()
+        np.testing.assert_allclose(s.rms, s.vad.rms(s.buf), rtol=1e-6)
 
 
 if __name__ == "__main__":

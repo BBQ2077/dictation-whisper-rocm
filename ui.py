@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -75,10 +76,22 @@ def _ensure_runtime() -> None:
     sys.exit(0)
 
 
+LOG_MAX = 1_000_000       # 紀錄檔超過約 1 MB 換成 .1，只留一份舊的
+
+
+def rotate(path: Path, limit: int = LOG_MAX) -> None:
+    try:
+        if path.stat().st_size > limit:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
 def log(msg: str) -> None:
     """寫進檔案。pythonw 沒有 stdout，print 會憑空消失，所以一律落檔。"""
     try:
         LOG_DIR.mkdir(exist_ok=True)
+        rotate(LOG_FILE)
         with LOG_FILE.open("a", encoding="utf-8") as f:
             f.write(f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
     except Exception:
@@ -118,19 +131,53 @@ def _atr_present() -> bool:
 
 TXT_APPEND = "append"   # 追加到同一個檔
 TXT_NEW = "new"         # 每次存新檔
-TXT_OFF = "off"         # 不寫檔
+TXT_KEEP_DAYS = ("1", "3", "7", "14", "30")
+_STAMP_LINE = re.compile(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] ")
+
+
+def prune_txt(path: Path, days: float, now: dt.datetime | None = None) -> int:
+    """刪掉超過 days 天的聽寫紀錄，回傳刪掉幾筆。只動本程式寫的格式：
+    追加檔裡以 [時間] 開頭的每一筆；新檔模式的「檔名-年月日-時分秒」檔。"""
+    cutoff = (now or dt.datetime.now()) - dt.timedelta(days=days)
+    removed = 0
+    if path.is_file():
+        keep, drop, n = [], False, 0
+        for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+            m = _STAMP_LINE.match(line)
+            if m:
+                drop = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S") < cutoff
+                n += drop
+            if not drop:
+                keep.append(line)
+        if n:
+            if keep:
+                path.write_text("".join(keep), encoding="utf-8")
+            else:
+                path.unlink()
+            removed += n
+    suffix = path.suffix or ".txt"
+    name = re.compile(re.escape(path.stem) + r"-(\d{8}-\d{6})" + re.escape(suffix))
+    if path.parent.is_dir():
+        for f in path.parent.iterdir():
+            m = name.fullmatch(f.name)
+            if m and f.is_file() and dt.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S") < cutoff:
+                f.unlink()
+                removed += 1
+    return removed
+
 
 TIMING_RELEASE = "放開後一次出"
 TIMING_SEGMENT = "邊說邊出：A 分段"
 TIMING_AGREE = "邊說邊出：B 即時"
 SETTINGS_FILE = ROOT / "config" / "ui.json"
 SETTINGS_KEYS = ("out_timing", "live_pause", "live_max", "inject_method", "hotkey_name",
-                 "lang", "use_gpu", "do_txt", "do_inject", "txt_mode", "txt_path")
+                 "lang", "use_gpu", "do_txt", "do_inject", "txt_mode", "txt_path", "txt_keep")
 SETTINGS_CHOICES = {
     "out_timing": (TIMING_RELEASE, TIMING_SEGMENT, TIMING_AGREE),
     "inject_method": ("貼上", "模擬按鍵"),
     "lang": ("zh", "en", "ja", "ko", "auto"),
-    "txt_mode": (TXT_APPEND, TXT_NEW, TXT_OFF),
+    "txt_mode": (TXT_APPEND, TXT_NEW),
+    "txt_keep": TXT_KEEP_DAYS,
 }
 
 HOTKEY_KEYS = ["ScrollLock", "Pause", "F4", "F5", "F6", "F7", "F8", "F9",
@@ -154,7 +201,7 @@ class DictationApp:
         self.rec = rec_mod.Recorder()
         self.busy = False
         self._t0 = 0.0
-        self._pending: list[str] = []      # 待轉的 wav
+        self._pending: list[tuple[str, bool]] = []   # 待轉的 (wav, 轉完要刪)
         self._uiq: "queue.Queue[tuple]" = queue.Queue()
 
         # 設定
@@ -166,7 +213,7 @@ class DictationApp:
         self.use_gpu = tk.BooleanVar(value=True)
 
         self.hotkey_name = tk.StringVar(value="ScrollLock")
-        self.do_txt = tk.BooleanVar(value=True)
+        self.do_txt = tk.BooleanVar(value=False)
         self.do_inject = tk.BooleanVar(value=True)
         self.inject_method = tk.StringVar(value="貼上")
         # 出字時機：放開後一次出／邊說邊出（分段 A、即時 B）
@@ -182,6 +229,7 @@ class DictationApp:
         self._atr_seen: bool | None = None
         self.txt_mode = tk.StringVar(value=TXT_APPEND)
         self.txt_path = tk.StringVar(value=str(DEFAULT_TXT))
+        self.txt_keep = tk.StringVar(value="7")
         self._load_settings()
 
         self.status = tk.StringVar(value="")
@@ -196,11 +244,35 @@ class DictationApp:
         self._srv_worker = False
 
         self._build()
+        self._cleanup_files()
         self.refresh_mics()
         self.start_hotkey()
         self._tick()
         self._reconfigure()
         log("UI 啟動完成")
+
+    def _cleanup_files(self) -> None:
+        """啟動時：刪掉舊版留在 out\\ 的錄音、上次沒刪到的暫存；寫 TXT 時順便清過期紀錄。"""
+        for f in (OUT_DIR / "take.wav", OUT_DIR / "from_media.wav"):
+            rec_mod.remove(f)
+        rec_mod.clean_stale()
+        if self.do_txt.get():
+            self._prune_txt()
+
+    def _keep_days(self) -> float:
+        try:
+            return float(self.txt_keep.get())
+        except ValueError:
+            return 7.0
+
+    def _prune_txt(self) -> None:
+        raw = self.txt_path.get().strip()
+        try:
+            n = prune_txt(Path(raw).expanduser() if raw else DEFAULT_TXT, self._keep_days())
+            if n:
+                log(f"TXT：刪掉 {n} 筆超過 {self.txt_keep.get()} 天的紀錄")
+        except Exception as exc:
+            log(f"TXT 清理失敗: {exc}")
 
     # ============================================================ 模型常駐
     def _want(self) -> tuple[str, str, bool]:
@@ -416,8 +488,9 @@ class DictationApp:
                         variable=self.txt_mode).pack(side="left")
         ttk.Radiobutton(r4, text="新檔", value=TXT_NEW,
                         variable=self.txt_mode).pack(side="left", padx=(8, 0))
-        ttk.Radiobutton(r4, text="不寫", value=TXT_OFF,
-                        variable=self.txt_mode).pack(side="left", padx=(8, 0))
+        ttk.Label(r4, text="保留(天)").pack(side="left", padx=(12, 2))
+        ttk.Combobox(r4, textvariable=self.txt_keep, width=4, state="readonly",
+                     values=list(TXT_KEEP_DAYS)).pack(side="left")
 
         # ---- 狀態列 ----
         st = ttk.Frame(self.root, padding=(14, 8, 14, 4))
@@ -457,6 +530,8 @@ class DictationApp:
             data = {}
         if data.get("inject_method") == "逐字":
             data["inject_method"] = "模擬按鍵"
+        if data.get("txt_mode") == "off":          # 舊版的「不寫」＝不勾「寫進 TXT」
+            data["do_txt"], data["txt_mode"] = False, TXT_APPEND
         for k in SETTINGS_KEYS:
             var, v = getattr(self, k), data.get(k)
             if isinstance(var, tk.BooleanVar):
@@ -721,7 +796,7 @@ class DictationApp:
         if not self.rec.recording:
             return
         if self._live:
-            self.rec.stop()             # 音訊已同步複製到 tap
+            self.rec.stop(save=False)   # 音訊已同步複製到 tap
             self.rec.tap = None
             self._drop_msg = self._check_dropout()
             self.busy = True
@@ -731,13 +806,15 @@ class DictationApp:
         wav = self.rec.stop()
         drop = self._check_dropout()
         if drop:
+            if wav is not None:
+                rec_mod.remove(wav)
             self.root.bell()
             self.set_state("idle", f"{drop}，這段沒送辨識，請重講")
             return
         if wav is None:
             self.set_state("idle", "沒有錄到聲音")
             return
-        self._pending.append(str(wav))
+        self._pending.append((str(wav), True))
         self.set_state("working", f"錄音結束，排隊轉文字（{len(self._pending)}）…")
         self._pump()
 
@@ -758,16 +835,31 @@ class DictationApp:
         key, lang, use_gpu = self._want()
         srv = self.srv if self._ensure_server() is None else None
         if srv is None and key != "whisper":
-            n, self._pending = len(self._pending), []
+            n = len(self._pending)
+            self._drop_pending()
             self.set_state("idle", f"{engines.SHORT[key]} 沒有載入，{n} 段沒轉（原因見模型那一列）")
             return
-        wav = Path(self._pending.pop(0))
+        path, temp = self._pending.pop(0)
+        wav = Path(path)
         self.busy = True
-        self.set_state("working", f"轉文字中… {wav.name}")
-        threading.Thread(target=self._worker, args=(wav, srv, lang, use_gpu),
+        self.set_state("working", "轉文字中…" if temp else f"轉文字中… {wav.name}")
+        threading.Thread(target=self._worker, args=(wav, temp, srv, lang, use_gpu),
                          daemon=True).start()
 
-    def _worker(self, wav: Path, srv, lang: str, use_gpu: bool) -> None:
+    def _drop_pending(self) -> None:
+        pending, self._pending = self._pending, []
+        for path, temp in pending:
+            if temp:
+                rec_mod.remove(path)
+
+    def _worker(self, wav: Path, temp: bool, srv, lang: str, use_gpu: bool) -> None:
+        try:
+            self._transcribe(wav, srv, lang, use_gpu)
+        finally:
+            if temp:
+                rec_mod.remove(wav)
+
+    def _transcribe(self, wav: Path, srv, lang: str, use_gpu: bool) -> None:
         t0 = time.time()
         try:
             if srv is not None:
@@ -886,7 +978,7 @@ class DictationApp:
         if inject and self.do_inject.get():
             done.append(self._inject(text))
 
-        if self.do_txt.get() and self.txt_mode.get() != TXT_OFF:
+        if self.do_txt.get():
             try:
                 p = self._write(text)
                 done.append(f"→ {Path(p).name}")
@@ -921,8 +1013,7 @@ class DictationApp:
                 time.sleep(0.08)
             method = "paste" if self.inject_method.get() == "貼上" else "key"
             textout.type_text(text, method=method, keep_clipboard=keep_clipboard)
-            t = winfocus.target()
-            log(f"inject[{method}] → {t[1] if t else '?'}: {len(text)} 字")
+            log(f"inject[{method}]: {len(text)} 字")
             return "已輸入"
         except Exception as exc:
             log(f"inject 失敗: {exc}\n{traceback.format_exc()}")
@@ -931,17 +1022,6 @@ class DictationApp:
     def _failed(self, exc: Exception) -> None:
         self.set_state("idle", "轉文字失敗")
         messagebox.showerror("轉文字失敗", str(exc))
-
-    def _log_stderr(self, err: str) -> None:
-        if not err.strip():
-            return
-        try:
-            p = ROOT / "logs" / "whisper.log"
-            p.parent.mkdir(exist_ok=True)
-            with p.open("a", encoding="utf-8") as f:
-                f.write(f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}]\n{err}\n")
-        except Exception:
-            pass
 
     # ============================================================ 狀態
     def set_state(self, state: str, detail: str = "") -> None:
@@ -980,6 +1060,7 @@ class DictationApp:
                 block = "\n" + block
         with path.open("a", encoding="utf-8") as f:
             f.write(block)
+        self._prune_txt()
         return path
 
     def pick_txt(self) -> None:
@@ -990,13 +1071,21 @@ class DictationApp:
             self.txt_path.set(p)
 
     def save_txt(self) -> None:
+        """文字區另存成一個檔：每次自己選位置，不會覆蓋聽寫紀錄，也不受保留天數影響。"""
         text = self.text.get("1.0", "end-1c").strip()
         if not text:
             messagebox.showinfo("沒有內容", "文字區是空的。")
             return
-        path = self._txt_target()
+        raw = self.txt_path.get().strip()
+        folder = (Path(raw).expanduser() if raw else DEFAULT_TXT).parent
+        p = filedialog.asksaveasfilename(
+            title="存成 TXT", defaultextension=".txt",
+            initialfile=f"文字區-{dt.datetime.now():%Y%m%d-%H%M}.txt",
+            initialdir=str(folder if folder.is_dir() else ROOT))
+        if not p:
+            return
+        path = Path(p)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text + "\n", encoding="utf-8")
         except Exception as exc:
             messagebox.showerror("寫入失敗", str(exc))
@@ -1030,18 +1119,20 @@ class DictationApp:
         if not p:
             return
         src = Path(p)
-        wav = src
-        if src.suffix.lower() != ".wav":
-            wav = OUT_DIR / "from_media.wav"
-            OUT_DIR.mkdir(exist_ok=True)
+        if src.suffix.lower() == ".wav":
+            self._pending.append((str(src), False))
+        else:
+            wav = rec_mod.temp_wav()
             try:
                 subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                                 "-i", str(src), "-ar", str(rec_mod.SAMPLE_RATE),
-                                "-ac", "1", str(wav)], check=True)
+                                "-ac", "1", str(wav)], check=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except Exception as exc:
+                rec_mod.remove(wav)
                 messagebox.showerror("轉檔失敗", f"{exc}\n\n需要 ffmpeg。")
                 return
-        self._pending.append(str(wav))
+            self._pending.append((str(wav), True))
         self._pump()
 
 
@@ -1063,6 +1154,7 @@ def main() -> None:
             app._shutdown_server()   # 模型跟著 UI 一起關
         except Exception:
             pass
+        app._drop_pending()          # 還沒轉的錄音暫存不留
         log("UI 結束")
 
 

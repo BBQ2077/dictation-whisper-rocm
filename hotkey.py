@@ -29,7 +29,7 @@ KEY_NAMES = {
     "PageUp": 0x21, "PageDown": 0x22,
     "PrintScreen": 0x2C,
     "RAlt": 0xA5, "LCtrl": 0xA2, "RCtrl": 0xA3, "LShift": 0xA0, "RShift": 0xA1,
-    "Esc": 0x1B, "Tab": 0x09, "CapsLock ": 0x14,
+    "Esc": 0x1B, "Tab": 0x09,
 }
 
 
@@ -59,9 +59,6 @@ class GlobalHotkey:
     def _is_down(self) -> bool:
         # GetAsyncKeyState 的高位元 (0x8000) = 目前是否按下
         return bool(user32.GetAsyncKeyState(self.vk) & 0x8000)
-
-    def is_held(self) -> bool:
-        return self._held
 
     # ---------- 背景執行 ----------
     def start(self) -> None:
@@ -97,15 +94,6 @@ class GlobalHotkey:
             fn()
         except Exception as exc:  # 熱鍵 callback 掛了不能拖垮整條 thread
             print(f"[hotkey] callback error: {exc}", flush=True)
-
-
-def flash_led(vk: int, times: int = 1, on_ms: int = 60) -> None:
-    """閃一下鍵盤指示燈（Signal virtual key）。"""
-    for _ in range(times):
-        user32.keybd_event(vk, 0x45, 0, 0)
-        time.sleep(on_ms / 1000)
-        user32.keybd_event(vk, 0x45, 2, 0)
-        time.sleep(on_ms / 1000)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 param([int]$Seconds = 180)
 $Root = Split-Path -Parent $PSScriptRoot
 $Log = Join-Path $Root 'logs\usbwatch.log'
+if ((Test-Path $Log) -and (Get-Item $Log).Length -gt 1MB) { Move-Item $Log "$Log.1" -Force }   # 超過 1 MB 換成 .1，只留一份舊的
 function Snap {
     $h = @{}
     Get-CimInstance Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%' OR PNPDeviceID LIKE 'SWD\\MMDEVAPI%'" |

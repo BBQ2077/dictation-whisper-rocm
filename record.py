@@ -3,14 +3,16 @@
 可單獨自測：
     python record.py --list
     python record.py --seconds 5
-    python record.py --wav out/sine.wav
+    python record.py --wav sine.wav
 """
 
 from __future__ import annotations
 
+import os
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -41,6 +43,37 @@ def is_dropout(wall: float, got: float) -> bool:
     return wall - got > DROP_BASE_S + DROP_RATIO * wall
 
 
+# 錄音暫存放在系統暫存資料夾，辨識完由 UI 刪掉
+TMP_PREFIX = "dictation-"
+
+
+def temp_wav() -> Path:
+    fd, p = tempfile.mkstemp(prefix=TMP_PREFIX, suffix=".wav")
+    os.close(fd)
+    return Path(p)
+
+
+def remove(path) -> None:
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def clean_stale(older_than: float = 3600.0) -> int:
+    """刪掉上次沒刪到（程式當掉）的錄音暫存；只看本程式的檔名，留下 older_than 秒內的（可能是另一個視窗正在用）。"""
+    n = 0
+    now = time.time()
+    for f in Path(tempfile.gettempdir()).glob(f"{TMP_PREFIX}*.wav"):
+        try:
+            if now - f.stat().st_mtime > older_than:
+                f.unlink()
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
 class Recorder:
     """錄音器。start() 非阻塞，stop() 回傳 WAV 路徑。"""
 
@@ -48,7 +81,6 @@ class Recorder:
         self._q: "queue.Queue[bytes]" = queue.Queue()
         self._stream = None
         self._frames: list[bytes] = []
-        self._wave_path: Path | None = None
         self._lock = threading.Lock()
         self.device = device
         self.tap = None              # live.Tap；None＝只錄成 WAV
@@ -117,8 +149,8 @@ class Recorder:
             except queue.Empty:
                 return
 
-    def stop(self) -> Path | None:
-        """停止錄音，寫入暫存 WAV（16 kHz mono），回傳路徑。"""
+    def stop(self, save: bool = True) -> Path | None:
+        """停止錄音，寫入暫存 WAV（16 kHz mono），回傳路徑；save=False 只停止（邊說邊出字時音訊已經送走）。"""
         with self._lock:
             stream, self._stream = self._stream, None
         if stream is None:
@@ -132,18 +164,15 @@ class Recorder:
         data = b"".join(self._frames)
         self._frames = []
         self.last_stats = (wall, len(data) / 2 / CHANNELS / DEVICE_SAMPLE_RATE)
-        if not data:
+        if not data or not save:
             return None
 
-        out_dir = ROOT / "out"
-        out_dir.mkdir(exist_ok=True)
-        path = out_dir / "take.wav"
+        path = temp_wav()
         with wave.open(str(path), "wb") as w:
             w.setnchannels(CHANNELS)
             w.setsampwidth(2)
             w.setframerate(SAMPLE_RATE)
             w.writeframes(_resample_to_16k(data))
-        self._wave_path = path
         return path
 
     @property
@@ -174,7 +203,6 @@ def transcribe(
     model: Path = DEFAULT_MODEL,
     language: str = "zh",
     gpu: bool = True,
-    on_stderr=None,
 ) -> str:
     """呼叫 whisper-cli，回傳帶標點的純文字。
 
@@ -197,22 +225,12 @@ def transcribe(
     if not gpu:
         cmd.append("-ng")
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", env=_env())
+    # HSA_OVERRIDE_GFX_VERSION 等 GPU 參數由 run.bat 從 config\local.bat 帶進環境變數，子程序直接繼承
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0:
         raise RuntimeError(f"whisper 失敗 (code {proc.returncode})：\n{proc.stderr[-1200:]}")
-    if on_stderr:
-        on_stderr(proc.stderr)
     return _clean(proc.stdout)
-
-
-def _env() -> dict:
-    import os
-
-    env = dict(os.environ)
-    # 需要時（例如顯示卡型號與下載的 ROCm 套件不完全對應）在環境變數設定 HSA_OVERRIDE_GFX_VERSION，
-    # run.bat 會從 config\local.bat 帶進來
-    return env
 
 
 def _clean(stdout: str) -> str:
@@ -255,6 +273,7 @@ if __name__ == "__main__":
             print(f"  [{i}] {name}")
         sys.exit(0)
 
+    temp = not args.wav
     if args.wav:
         wav = Path(args.wav)
         print("wav:", wav)
@@ -271,6 +290,10 @@ if __name__ == "__main__":
         sys.exit(1)
 
     t0 = time.time()
-    text = transcribe(wav, gpu=not args.no_gpu)
+    try:
+        text = transcribe(wav, gpu=not args.no_gpu)
+    finally:
+        if temp:
+            remove(wav)
     print(f"轉文字耗時 {time.time() - t0:.1f}s")
     print("文字：", text)

@@ -99,6 +99,8 @@ class Vad:
 
     def push(self, r: np.ndarray) -> None:
         self.hist.extend(float(v) for v in r)
+        if len(self.hist) > 4000:              # threshold 只看最後 2000 個
+            del self.hist[:-2000]
 
 
 # ---------------------------------------------------------------- 文字
@@ -238,9 +240,12 @@ class LiveSession:
         x = self.rs.feed(raw)
         if len(x):
             self.buf = np.concatenate([self.buf, x])
+            # 只算新湊滿的 frame（緩衝區開頭一律以整個 frame 為單位丟掉，舊的值不會變）
             n_old = len(self.rms)
-            self.rms = self.vad.rms(self.buf)
-            self.vad.push(self.rms[n_old:])
+            new = self.vad.rms(self.buf[n_old * FRAME:])
+            if len(new):
+                self.rms = np.concatenate([self.rms, new])
+                self.vad.push(new)
         return True
 
     def _drop(self, n: int) -> None:
